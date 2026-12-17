@@ -1,0 +1,77 @@
+name: Publish signed CLI assets
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version of the staged signed release (X.Y.Z)
+        required: true
+        type: string
+  push:
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+concurrency:
+  group: public-cli-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version || github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: bash -n stage.sh && python3 -m py_compile verify.py
+      - name: Exercise verification on the last public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.1.49 -D assets
+          python3 verify.py 0.1.49 assets
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the staged draft before publishing
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            [[ "$GITHUB_REF" == refs/heads/main ]]
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          export TAG="v$VERSION"
+          api="repos/$GITHUB_REPOSITORY/releases"
+          id=$(gh api "$api?per_page=100" --jq '[.[] | select(.tag_name == env.TAG and .draft)] | if length == 1 then .[0].id else empty end')
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "$api/$id" > draft.json
+          jq -e '.draft and .target_commitish == "main" and (.assets | length == 10)' draft.json
+          mkdir assets
+          while read -r asset; do
+            gh api "$api/assets/$asset" -H 'Accept: application/octet-stream' > "assets/$asset"
+          done < <(jq -r '.assets[].id' draft.json)
+          python3 verify.py "$VERSION" assets draft.json
+          # The reviewed lock covers every byte, including the executable installer.
+          (cd assets && sha256sum -- * | LC_ALL=C sort) > actual.sha256
+          diff -u "locks/$VERSION.sha256" actual.sha256
+          latest=$(gh release view --json tagName --jq .tagName)
+          [[ "$latest" != "$TAG" && "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -1)" == "$TAG" ]]
+          gh api "$api/$id" | jq -e --slurpfile before draft.json '.draft and .tag_name == env.TAG and (.assets | map([.id,.name,.digest,.size])) == ($before[0].assets | map([.id,.name,.digest,.size]))' >/dev/null
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[] | select(.ref == ("refs/tags/" + env.TAG)) | .ref')
+          if [[ -n "$existing" ]]; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          fi
+          gh api -X PATCH "$api/$id" -F draft=false -f make_latest=true --jq .html_url
+          test "$(gh release view --json tagName --jq .tagName)" = "$TAG"
