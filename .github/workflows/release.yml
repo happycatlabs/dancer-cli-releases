@@ -54,6 +54,10 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           export TAG="v$VERSION"
           api="repos/$GITHUB_REPOSITORY/releases"
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && gh api "$api/tags/$TAG" --jq .draft 2>/dev/null | grep -qx false; then
+            echo "$TAG was already published by the source workflow; there is no draft to finalize."
+            exit 0
+          fi
           id=$(gh api "$api?per_page=100" --jq '[.[] | select(.tag_name == env.TAG and .draft)] | if length == 1 then .[0].id else empty end')
           [[ "$id" =~ ^[0-9]+$ ]]
           gh api "$api/$id" > draft.json
