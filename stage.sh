@@ -15,5 +15,7 @@ gh release download "dancer-v$version" -R "$src" -D "$dir/assets"
 python3 "$(dirname "$0")/verify.py" "$version" "$dir/assets"
 test "$(jq -r .sourceCommit "$dir/assets/manifest.json")" = "$sha"
 (cd "$dir/assets" && jq -r '.assets[] | [.digest[7:],.name] | join("  ")' ../source.json | sha256sum -c -)
+mkdir -p locks
+jq -r '.assets[] | [.digest[7:],.name] | join("  ")' "$dir/source.json" | LC_ALL=C sort > "locks/$version.sha256"
 gh release create "v$version" -R "$dest" --draft --target main --title "Dancer $version" \
   --notes "Signed standalone Dancer CLI from $src@$sha." "$dir/assets/"*
